@@ -17,6 +17,37 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Overload queue: oldest first while short, newest first while long
+  (`LIFO_DEPTH=12288`)** (`src/server.ts`, `src/http.ts`): when a wait
+  returns a full chunk of events the loop is behind, so instead of serving
+  connections in the order the kernel reports them it first reads every ready
+  socket into a 512-byte pooled buffer and queues the connection. The queue
+  is served oldest first while it is short. Once it holds more than
+  `LIFO_DEPTH` requests it is served newest first until it has drained to a
+  sixteenth of that, so a burst or a stall that the box cannot absorb delays
+  the requests already late rather than every request that arrives after
+  them. It costs no CPU: with spare capacity waits are never full and the
+  path is not entered, and a calm 300,000-user run measures the same per
+  request as before. It does not add capacity either. What it changes is who
+  waits when the box is short of CPU: under sustained shortage (a
+  real-time-priority process taking 35–40% of the core on a local rig) the
+  whole-run p95 went from 1.0–1.4 s to 0.1–0.3 s, and the cost is that the
+  oldest few requests wait seconds instead of everyone waiting about one
+  (worst single request 8.3 s against 3.0 s). The depth is roughly 0.4 s of
+  work at this entry's throughput, chosen with the challenge's 500 ms p95
+  mark in mind; `LIFO_DEPTH=0` turns the queue off. `QUEUE_ALWAYS=1` forces
+  every request through the queue and exists for the tests and for the
+  second half of the build's profile training, which would otherwise never
+  execute that path.
+
+- **Checkpointer at `nice` 10 instead of 19** (`src/main.ts`): at `nice` 19
+  a saturated server starved the checkpointer, the WAL grew to the 65,536-frame
+  inline backstop (about 270 MB of log plus its page-cache copy, the RAM
+  inflation on the failed grader runs) and the server then held writes
+  waiting for a process that could not run. At `nice` 10 the same saturated
+  runs kept the WAL at about 16,900 frames; latency under saturation was
+  no worse and calm runs are unchanged.
+
 - **Pre-allocated 5 × 65,535-slot io_uring rings (`RING_RESERVE=327000`)**
   (`src/main.ts`): pre-allocates 5 exact wide rings (`327,675` slots, avoiding
   an unused 6th ring) at startup instead of lazily creating the 5th ring at
@@ -68,7 +99,7 @@ machine) or in instructions a request:
 - **Passive-only WAL restart (`WAL_HOLD_FRAMES=16384`, `WAL_HOLD_MAX_MS=400`)**
   (`src/server.ts`, `src/main.ts`): removes the separate `RESTART` checkpointer
   process and never runs `PRAGMA wal_checkpoint(RESTART)`. Instead, the single
-  `nice 19` checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
+  low-priority checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
   `16,384` frames and the checkpointer has backfilled within `1,024` frames of
   the tail (or past `32,768` frames), the serving loop briefly holds incoming
   writes while reads keep serving at full speed until `nBackfill >= mxFrame`
@@ -242,7 +273,7 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   statement journal, which inside a group copied each page the group had
   already changed.
 - **Checkpoints off the request path.** The checkpointer, at `nice`
-  `CHECKPOINT_NICE` (19), runs a PASSIVE checkpoint every `CHECKPOINT_MS`
+  `CHECKPOINT_NICE` (10), runs a PASSIVE checkpoint every `CHECKPOINT_MS`
   (250); once the log holds `RESTART_FRAMES` (16,384) frames, a second
   process at normal priority (`CKPT_SPLIT`, 1) waits until the copy is within
   1,024 frames of the end, then runs a RESTART checkpoint that holds writers
@@ -305,7 +336,7 @@ writes), `BATCH_MIN` (64), `BATCH_MS`
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
 `BATCH_US` (1000; 0 uses `BATCH_MS`),
 `CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
-`CHECKPOINT_NICE` (19; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
+`CHECKPOINT_NICE` (10; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
 through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
 reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
@@ -314,6 +345,7 @@ before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
 default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (327000;
 pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS` (15000;
 `malloc_trim(0)` interval in ms, 0 disables),
+`LIFO_DEPTH` (12288; queued requests past which an overloaded loop serves newest first, 0 disables the queue), `QUEUE_ALWAYS` (0; 1 queues every request, for tests and profile training),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s).
 
