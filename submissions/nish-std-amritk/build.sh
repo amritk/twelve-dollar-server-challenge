@@ -28,16 +28,14 @@ build() { "$NISH" --allow-panics src/main.ts -o build/ --cpu x86-64-v3 --link "$
 
 PORT_TRAIN=39217
 SECRET_TRAIN=pgo-training-secret-not-the-real-one
-train() {
-  local dir=build/pgo pid ok=0 ok_exit=0
-  rm -rf "$dir"
-  mkdir -p "$dir"
-  build build/feed-train --pgo-generate > "$dir/build.log" 2>&1 || return 1
-  "$NODE" train/train.mjs db "$dir/train.db" 2> "$dir/db.log" || return 1
+# One training run: the instrumented server serves train.mjs's load for 10 s
+# and exits by itself, which writes its profile. `$1` is QUEUE_ALWAYS.
+train_run() {
+  local dir=build/pgo pid ok=0 ok_exit=0 before
   # The serving process returns from its loop after EXIT_AFTER_MS, so it
   # exits normally and writes its profile; the rest are stopped after.
-  setsid env SQLITE_PATH="$dir/train.db" JWT_SECRET="$SECRET_TRAIN" HOST=127.0.0.1 PORT="$PORT_TRAIN" \
-    EXIT_AFTER_MS=14000 LLVM_PROFILE_FILE="$PWD/$dir/feed-%p.profraw" build/feed-train > "$dir/server.log" 2>&1 &
+  setsid env SQLITE_PATH="$dir/train.db" JWT_SECRET="$SECRET_TRAIN" HOST=127.0.0.1 PORT="$PORT_TRAIN" QUEUE_ALWAYS="$1" \
+    EXIT_AFTER_MS=14000 LLVM_PROFILE_FILE="$PWD/$dir/feed-%p.profraw" build/feed-train >> "$dir/server.log" 2>&1 &
   pid=$!
   for _ in $(seq 1 100); do
     if curl -fs -o /dev/null "http://127.0.0.1:$PORT_TRAIN/health"; then ok=1; break; fi
@@ -45,14 +43,12 @@ train() {
   done
   # Profiles written by now (the ring probe's); the serving process adds one
   # when it exits.
-  local before
   before=$(find "$dir" -name 'feed-*.profraw' | wc -l)
   if [ "$ok" = 1 ]; then
     "$NODE" train/train.mjs load "$PORT_TRAIN" "$SECRET_TRAIN" 10 > "$dir/load.log" 2>&1 || ok=0
   fi
   # Wait for the serving process's own exit, then stop the supervisor and
   # the checkpointer.
-  ok_exit=0
   for _ in $(seq 1 300); do
     if [ "$(find "$dir" -name 'feed-*.profraw' | wc -l)" -gt "$before" ]; then ok_exit=1; break; fi
     sleep 0.1
@@ -60,7 +56,20 @@ train() {
   sleep 0.5
   kill -TERM -- -"$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
-  [ "$ok" = 1 ] && [ "$ok_exit" = 1 ] || return 1
+  [ "$ok" = 1 ] && [ "$ok_exit" = 1 ]
+}
+
+# Two runs, so the profile covers both ways a pass is served: as it is read,
+# and through the overload queue (QUEUE_ALWAYS=1), which a 10 s burst on
+# loopback would otherwise never reach.
+train() {
+  local dir=build/pgo
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  build build/feed-train --pgo-generate > "$dir/build.log" 2>&1 || return 1
+  "$NODE" train/train.mjs db "$dir/train.db" 2> "$dir/db.log" || return 1
+  train_run 0 || return 1
+  train_run 1 || return 1
   "$PROFDATA" merge -o "$dir/feed.profdata" "$dir"/feed-*.profraw 2> "$dir/merge.log" || return 1
   build bin/feed --pgo-use "$PWD/$dir/feed.profdata"
 }
