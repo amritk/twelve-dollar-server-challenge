@@ -95,6 +95,28 @@ enter per ring), for up to 1 ms more on a request. Expected gain under 1%.
 
 Only if H0 shows `TCPMemoryPressures` or `PruneCalled`.
 
+## H9: more receive buffers a ring (needs a patched runtime)
+
+On the replica at 320,000, receives ran out of provided buffers about 29,000
+times during the ramp, with up to 5,556 connections parked at once. A parked
+connection's request stays in the kernel's receive queue, where it holds a
+whole 4 KiB page of TCP memory, and the box's `tcp_mem` puts pressure at
+29,818 pages. The count is fixed in the runtime at 1,024 a ring.
+
+`runtime-bufs-4096.patch` raises it to 4,096 (2 KiB each, so about 30 MB
+more across 5 rings). It is for an experiment only: an entry must build with
+stock Nish, so a result here is a case for a runtime option, not something
+to submit.
+
+    cd "$(npm root -g)/nish" && patch -p1 < <entry>/hypo/runtime-bufs-4096.patch
+    cd <entry> && ./build.sh          # then run as `bufs4k`, against `base`
+    cd "$(npm root -g)/nish" && patch -R -p1 < <entry>/hypo/runtime-bufs-4096.patch
+    cd <entry> && ./build.sh          # back to stock
+
+With the patch the entry passes the 42 checks and serves 300,000 users on a
+local rig at the same latency. Compare `nobufs` and `parked_peak` in the
+`uring-stats` line, the peak of `TCP: mem` in `/proc/net/sockstat`, and p99.
+
 ## Not here
 
 An overload queue that serves newest-first once the backlog is deep was

@@ -1,0 +1,11 @@
+--- a/runtime/runtime-uring.c	2026-12-13 05:15:20.925980926 +0000
++++ b/runtime/runtime-uring.c	2026-12-13 05:15:20.928262494 +0000
+@@ -649,7 +649,7 @@
+ /* The default sizes, which a pooled ring is made at. */
+ #define UR_SQ_DEFAULT 1024
+ #define UR_CQ_DEFAULT 8192
+-#define UR_BUF_COUNT_DEFAULT 1024
++#define UR_BUF_COUNT_DEFAULT 4096
+ #define UR_BUF_SIZE_DEFAULT 2048
+ struct ur_sizes {
+   uint32_t slots, buf_count, buf_size, sq_entries, cq_entries;
