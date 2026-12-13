@@ -43,6 +43,9 @@ import {
 
 /** glibc's malloc_trim(3): returns free heap pages to the OS so ramp bursts do not hold RSS. */
 declare function malloc_trim(pad: u64): i32
+/** creat(2) and ftruncate(2), for the flag file the checkpointer reads (`CKPT_YIELD`). */
+declare function creat(path: string, mode: i32): i32
+declare function ftruncate(fd: i32, length: i64): i32
 
 const R_NONE: i32 = 0
 const R_HEALTH: i32 = 1
@@ -129,6 +132,8 @@ export class ServerConfig {
   walHoldFrames: i64 = 0
   /** Safety cap on a single WAL restart write-hold in ms (`WAL_HOLD_MAX_MS`). */
   walHoldMaxMs: i32 = 400
+  /** While the loop is behind, tell the checkpointer to wait and start no write hold (`CKPT_YIELD`). */
+  ckptYield: boolean = false
   /** Batch writes across passes for this many ms before committing (`WRITE_WIN_MS`, 0 disables). */
   writeWinMs: i32 = 0
   /** Keep a read transaction open across read-only passes up to this many ms (`KEEP_READ_MS`, 0 disables). */
@@ -341,6 +346,13 @@ export class FeedServer {
   shmHead: u8[]
   walHoldFrames: i64 = 0
   walHoldMaxMs: i32 = 400
+  ckptYield: boolean = false
+  /** The flag file's descriptor, and whether the loop is behind: `fullRun` waits in a row came back full. */
+  busyFd: i32 = -1
+  behind: boolean = false
+  fullRun: i32 = 0
+  calmRun: i32 = 0
+  behindCount: i64 = 0
   writeWinMs: i32 = 0
   writeWinStartMs: i64 = 0
   keepReadMs: i32 = 0
@@ -437,6 +449,11 @@ export class FeedServer {
     this.shmHead = new Array<u8>(104)
     this.walHoldFrames = cfg.walHoldFrames
     this.walHoldMaxMs = cfg.walHoldMaxMs
+    this.ckptYield = cfg.ckptYield && cfg.walHoldFrames > toI64(0)
+    if (this.ckptYield) {
+      this.busyFd = creat(`${cfg.sqlitePath}-busy`, 420)
+      this.ckptYield = this.busyFd >= 0
+    }
     this.writeWinMs = cfg.writeWinMs
     this.keepReadMs = cfg.keepReadMs
     this.tailMaxAt = new Array<u8>(64)
@@ -551,6 +568,26 @@ export class FeedServer {
       const n: i32 = this.batchUs > 0
         ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
         : pollWait(this.loop, ready, waitMs)
+      if (this.ckptYield && n >= 0) {
+        // Behind: eight waits in a row came back full. The checkpointer
+        // then leaves its copies until eight in a row did not, or the log
+        // is three times its restart size.
+        if (n >= WAIT_CHUNK) {
+          this.fullRun = this.fullRun + 1
+          this.calmRun = 0
+        } else {
+          this.calmRun = this.calmRun + 1
+          this.fullRun = 0
+        }
+        if (!this.behind && this.fullRun >= 8) {
+          this.behind = true
+          this.behindCount = this.behindCount + toI64(1)
+          ftruncate(this.busyFd, toI64(1))
+        } else if (this.behind && this.calmRun >= 8) {
+          this.behind = false
+          ftruncate(this.busyFd, toI64(0))
+        }
+      }
       if (n < 0) {
         if (n === -4 || n === -11 || n === -12 || n === -16) {
           continue
@@ -650,7 +687,7 @@ export class FeedServer {
           const b: u8[] = this.shmHead
           const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
           const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))
-          if (mx >= this.walHoldFrames && (mx - fl <= toI64(1024) || mx >= this.walHoldFrames * toI64(2))) {
+          if (mx >= this.walHoldFrames && (!this.behind || mx >= this.walHoldFrames * toI64(3)) && (mx - fl <= toI64(1024) || mx >= this.walHoldFrames * toI64(2))) {
             this.walHolding = true
             this.walHoldStartMs = this.passMs
             this.walHolds = this.walHolds + toI64(1)

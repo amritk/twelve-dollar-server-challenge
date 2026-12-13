@@ -335,6 +335,7 @@ before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
 default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (327000;
 pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS` (15000;
 `malloc_trim(0)` interval in ms, 0 disables),
+`CKPT_YIELD` (0; experimental: 1 has the checkpointer leave its copies, and the server start no write hold, while eight waits in a row came back full, up to a log of three times `WAL_HOLD_FRAMES`; the server keeps a flag file `<database>-busy` for it),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s).
 

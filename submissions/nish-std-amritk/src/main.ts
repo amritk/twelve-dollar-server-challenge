@@ -12,7 +12,7 @@
 // gets. Where it does not, five processes on descriptors hold SLOTS (60,000)
 // each. README.md lists the other optional variables.
 import { NET_LISTEN_RING, NET_LISTEN_RING_WIDE, NET_RING_RESERVE, NET_SO_RCVBUF, NET_TCP_QUICKACK, netRingState, netSetOption, pollCreate, pollWait, tcpListenFlags } from "nish:net"
-import { fileOpen, fileReadAt } from "nish:fs"
+import { fileOpen, fileReadAt, fileSize } from "nish:fs"
 import { getenv, monotonicNanos } from "nish:process"
 import { PREFORK_STOPPED, PreforkConfig, preforkWith } from "nish/net/prefork"
 import { Database, OPEN_READWRITE, openDatabase } from "nish/sqlite"
@@ -110,7 +110,7 @@ const open = (path: string, pragmas: string[]): Database | null => {
  * file is synced just before each RESTART, so the RESTART holds the lock only
  * to copy and sync its last frames.
  */
-const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean, holdFrames: i64): i32 => {
+const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean, holdFrames: i64, yields: boolean): i32 => {
   // On one CPU the checkpointer would take the server's core for its whole
   // copy; at a low priority it copies in the time the server leaves idle.
   if (nice > 0) {
@@ -152,6 +152,8 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   let sMax: i64 = 0
   let at: i64 = monotonicNanos()
   let urgent: boolean = false
+  let busyFd: i32 = -1
+  let nY: i64 = 0
   while (true) {
     if (holdFrames > toI64(0)) {
       if (urgent) {
@@ -177,6 +179,23 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
     } else {
       pollWait(tick, ready, everyMs)
     }
+    // The serving loop is behind (its flag file holds a byte): the copy can
+    // wait, up to a log of three times the size it restarts at.
+    if (yields && holdFrames > toI64(0)) {
+      if (busyFd < 0) {
+        busyFd = fileOpen(`${path}-busy`)
+      }
+      if (busyFd >= 0 && fileSize(busyFd) > toI64(0)) {
+        if (shmFd < 0) {
+          shmFd = fileOpen(`${path}-shm`)
+        }
+        if (shmFd >= 0 && fileReadAt(shmFd, shmHead, 0, 104, toI64(0)) === 104 && le32(shmHead, 16) < holdFrames * toI64(3)) {
+          nY++
+          pollWait(tick, ready, 10)
+          continue
+        }
+      }
+    }
     const t0: i64 = monotonicNanos()
     // One row: (busy, frames in the log, frames checkpointed).
     let frames: i64 = 0
@@ -195,7 +214,8 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
     if (frames > maxFrames) maxFrames = frames
     if (stats && t1 - at >= toI64(10000) * toI64(1000000)) {
       const ms: i64 = toI64(1000000)
-      console.log(`ckpt passive=${nP} ${pNs / ms}ms max=${pMax / ms}ms restart=${nR} ${rNs / ms}ms max=${rMax / ms}ms fail=${rFail} maxFrames=${maxFrames} stepMax=${sMax / ms}ms`)
+      console.log(`ckpt passive=${nP} ${pNs / ms}ms max=${pMax / ms}ms restart=${nR} ${rNs / ms}ms max=${rMax / ms}ms fail=${rFail} maxFrames=${maxFrames} stepMax=${sMax / ms}ms yields=${nY}`)
+      nY = 0
       sMax = 0
       nP = 0
       pNs = 0
@@ -361,6 +381,7 @@ export const main = (): i32 => {
   cfg.feedTail = workers === 1 && (getenv("FEED_TAIL") ?? "1") !== "0"
   cfg.walHoldFrames = workers === 1 && (getenv("WAL_HOLD_FRAMES") ?? "16384") !== "0" ? toI64(envInt("WAL_HOLD_FRAMES", 16384)) : toI64(0)
   cfg.walHoldMaxMs = envInt("WAL_HOLD_MAX_MS", 400)
+  cfg.ckptYield = (getenv("CKPT_YIELD") ?? "0") === "1"
   cfg.writeWinMs = workers === 1 ? envInt("WRITE_WIN_MS", 5) : 0
   cfg.keepReadMs = workers === 1 ? envInt("KEEP_READ_MS", 0) : 0
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
@@ -389,7 +410,7 @@ export const main = (): i32 => {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames)
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames, (getenv("CKPT_YIELD") ?? "0") === "1")
   }
   if (split && index === workers + 1) {
     return restarter(cfg.sqlitePath, envInt("RESTART_POLL_MS", 50), toI64(restartFrames), toI64(envInt("TAIL_FRAMES", 1024)), (getenv("STATS") ?? "0") === "1")
