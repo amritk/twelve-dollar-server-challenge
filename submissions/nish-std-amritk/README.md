@@ -360,7 +360,9 @@ pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS`
 `malloc_trim(0)` interval in ms, 0 disables),
 `LIFO_DEPTH` (12288; queued requests past which an overloaded loop serves the
 newest first, 0 for no queue), `QUEUE_AGE_MS` (8000; the wait after which the
-oldest queued requests get an eighth of each pass, 0 never), `QUEUE_ALWAYS`
+oldest queued requests get an eighth of each pass, 0 never), `LIFO_MS` (0; when set,
+the queue goes newest first once its oldest request has waited this many ms,
+until one pass can serve all of it, instead of by `LIFO_DEPTH`; experimental), `QUEUE_ALWAYS`
 (0; 1 sends every pass through the queue, for tests),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s, the queue's length, peak and newest-first passes among them).

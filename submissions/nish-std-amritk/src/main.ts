@@ -354,6 +354,7 @@ export const main = (): i32 => {
   cfg.lifoDepth = (getenv("LIFO_DEPTH") ?? "12288") === "0" ? 0 : envInt("LIFO_DEPTH", 12288)
   cfg.queueAlways = (getenv("QUEUE_ALWAYS") ?? "0") === "1"
   cfg.queueAgeMs = (getenv("QUEUE_AGE_MS") ?? "8000") === "0" ? 0 : envInt("QUEUE_AGE_MS", 8000)
+  cfg.lifoMs = envInt("LIFO_MS", 0)
   cfg.batchUs = (getenv("BATCH_US") ?? "1000") === "0" ? 0 : envInt("BATCH_US", 1000)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)

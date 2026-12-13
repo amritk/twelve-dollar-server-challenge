@@ -152,6 +152,8 @@ export class ServerConfig {
   queueAlways: boolean = false
   /** Once the oldest queued request has waited this long, newest-first passes give it a share (`QUEUE_AGE_MS`, 0 never). */
   queueAgeMs: i32 = 8000
+  /** Newest first once the oldest queued request has waited this long, instead of by depth (`LIFO_MS`, 0 goes by `LIFO_DEPTH`). */
+  lifoMs: i32 = 0
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -387,6 +389,7 @@ export class FeedServer {
   qGen: i32[]
   qAt: i64[]
   queueAgeMs: i32
+  lifoMs: i32
   qHead: i32 = 0
   qLen: i32 = 0
   lifo: boolean = false
@@ -454,6 +457,7 @@ export class FeedServer {
     this.qGen = new Array<i32>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
     this.qAt = new Array<i64>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
     this.queueAgeMs = cfg.queueAgeMs
+    this.lifoMs = cfg.lifoMs
     this.feed = db.prepare(`${POST_SQL} ORDER BY p.created_at DESC, p.id DESC LIMIT 20`).expect("feed")
     this.post = db.prepare(`${POST_SQL} WHERE p.id = ?1`).expect("post")
     this.insertPost = db
@@ -878,7 +882,25 @@ export class FeedServer {
    */
   serveQueued(): void {
     const conns: Conns = this.conns
-    if (!this.lifo && this.qLen > this.lifoDepth) {
+    if (this.lifoMs > 0) {
+      // By time: a reply later than the kernel's delayed-ACK time (40 ms)
+      // costs a bare ACK of its own, so the requests still inside it go
+      // first once the oldest is past `lifoMs`, until one pass can serve
+      // all that is queued. Entries at the front that are gone do not count.
+      while (this.qLen > 0) {
+        const h: i32 = this.qConn[this.qHead]
+        if (conns.get(h, C_FD) >= 0 && conns.get(h, C_GEN) === this.qGen[this.qHead] && (conns.get(h, C_FLAGS) & F_QUEUED) !== 0) {
+          break
+        }
+        this.qHead = (this.qHead + 1) & (QUEUE_CAP - 1)
+        this.qLen = this.qLen - 1
+      }
+      if (!this.lifo && this.qLen > 0 && this.passMs - this.qAt[this.qHead] >= toI64(this.lifoMs)) {
+        this.lifo = true
+      } else if (this.lifo && this.qLen <= QUEUE_BUDGET) {
+        this.lifo = false
+      }
+    } else if (!this.lifo && this.qLen > this.lifoDepth) {
       this.lifo = true
     } else if (this.lifo && this.qLen <= this.lifoDepth / 16) {
       this.lifo = false
