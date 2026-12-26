@@ -31,6 +31,52 @@ declare function openat(dirfd: i32, path: string, flags: i32): i32
 declare function fsync(fd: i32): i32
 /** libc's posix_fadvise(2): advice 4 is POSIX_FADV_DONTNEED. */
 declare function posix_fadvise(fd: i32, off: i64, len: i64, advice: i32): i32
+/**
+ * libc's statvfs(3), which fills the 112 bytes at `buf`. `n`, the bytes it may
+ * touch, is for the compiler; the C function takes two arguments and does not
+ * read the register a third comes in.
+ */
+declare function statvfs(path: string, buf: u8[], n: u64): i32
+
+/** A WAL frame's bytes: its 24-byte header and a 4,096-byte page. */
+const WAL_FRAME: i64 = 4120
+/** The most the log may take: 8 GiB. */
+const WAL_MAX_BYTES: i64 = 8589934592
+/**
+ * The start of the log that stays in the page cache, and what the file is cut
+ * to when the log starts again (`WAL_LIMIT_KIB`): 64 MiB. Frames are not whole
+ * pages, so one written over a page that was dropped would first read it back
+ * from the disk, in the serving loop; past this point a log that has started
+ * again only ever writes new pages.
+ */
+const WAL_KEEP: i64 = 67108864
+
+/** The little-endian 64-bit word at `b[at]`. */
+const le64 = (b: u8[], at: i32): i64 => {
+  let v: u64 = toU64(0)
+  for (let k: i32 = 7; k >= 0; k--) {
+    const i: i32 = at + k
+    v = (v << toU64(8)) | (i >= 0 && i < toI32(b.length) ? toU64(b[i]) : toU64(0))
+  }
+  return toI64(v)
+}
+
+/**
+ * How many frames the log may hold before writes wait for it to start again:
+ * half the space free beside the database, at most 8 GiB, and never under
+ * 16,384 frames (64 MiB), which is also the answer when the space is unknown.
+ */
+const walFrameLimit = (path: string): i32 => {
+  const st: u8[] = new Array<u8>(256)
+  if (statvfs(path, st, toU64(256)) !== 0) {
+    return 16384
+  }
+  // f_frsize at byte 8, and f_bavail, in those units, at byte 32.
+  const free: i64 = le64(st, 8) * le64(st, 32)
+  const half: i64 = free / toI64(2)
+  const frames: i64 = (half > WAL_MAX_BYTES ? WAL_MAX_BYTES : half) / WAL_FRAME
+  return frames < toI64(16384) ? 16384 : toI32(frames)
+}
 
 /**
  * The ring probe, run as a child of the supervisor before any worker starts:
@@ -112,7 +158,7 @@ const open = (path: string, pragmas: string[]): Database | null => {
  * file is synced just before each RESTART, so the RESTART holds the lock only
  * to copy and sync its last frames.
  */
-const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean, holdFrames: i64, pageDrop: boolean): i32 => {
+const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean, holdFrames: i64, pageDrop: boolean, walDrop: boolean): i32 => {
   // On one CPU the checkpointer would take the server's core for its whole
   // copy; at a low priority it copies in the time the server leaves idle.
   if (nice > 0) {
@@ -155,6 +201,10 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   let at: i64 = monotonicNanos()
   let urgent: boolean = false
   let drops: i64 = 0
+  // The log, read-only, only to drop its copied frames from the page cache;
+  // `walCut` is how far it has been dropped, a whole number of pages.
+  let walFd: i32 = -1
+  let walCut: i64 = WAL_KEEP
   while (true) {
     if (holdFrames > toI64(0)) {
       if (urgent) {
@@ -204,6 +254,27 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
       if (posix_fadvise(dbFd, toI64(0), toI64(0), 4) === 0) {
         drops++
       }
+    }
+    // A log that is not started again every few seconds would keep every
+    // frame ever written in the page cache, which the sockets need more.
+    // Frames the checkpoint has copied are done with, and clean: it syncs the
+    // log before it copies from it. Only whole pages of them are dropped.
+    if (walDrop && p.isOk() && filled > toI64(0)) {
+      if (walFd < 0) {
+        walFd = openat(-100, `${path}-wal`, 0)
+      }
+      const upTo: i64 = ((toI64(32) + filled * WAL_FRAME) / toI64(4096)) * toI64(4096)
+      if (upTo < walCut && walCut > WAL_KEEP) {
+        walCut = WAL_KEEP
+      }
+      if (walFd >= 0 && upTo - walCut >= toI64(1048576) && posix_fadvise(walFd, walCut, upTo - walCut, 4) === 0) {
+        walCut = upTo
+      }
+    }
+    // Near the limit the database file is synced here, while writes go on, so
+    // that the checkpoint they will wait for has little left to sync.
+    if (holdFrames > toI64(0) && dbFd >= 0 && frames >= holdFrames - holdFrames / toI64(8) && frames - filled > toI64(0)) {
+      fsync(dbFd)
     }
     const t1: i64 = monotonicNanos()
     nP++
@@ -381,9 +452,9 @@ export const main = (): i32 => {
   const rings: boolean = (getenv("RING") ?? "1") !== "0" && ringsWork()
   const workers: i32 = envInt("WORKERS", rings ? 1 : 5)
   cfg.feedTail = workers === 1 && (getenv("FEED_TAIL") ?? "1") !== "0"
-  cfg.walHoldFrames = workers === 1 && (getenv("WAL_HOLD_FRAMES") ?? "16384") !== "0" ? toI64(envInt("WAL_HOLD_FRAMES", 16384)) : toI64(0)
+  cfg.walHoldFrames = workers === 1 && (getenv("WAL_HOLD_FRAMES") ?? "1") !== "0" ? toI64(envInt("WAL_HOLD_FRAMES", walFrameLimit(cfg.sqlitePath))) : toI64(0)
   cfg.walHoldMaxMs = envInt("WAL_HOLD_MAX_MS", 400)
-  cfg.writeWinMs = workers === 1 ? envInt("WRITE_WIN_MS", 5) : 0
+  cfg.writeWinMs = workers === 1 ? envInt("WRITE_WIN_MS", 12) : 0
   cfg.keepReadMs = workers === 1 ? ((getenv("KEEP_READ_MS") ?? "20") === "0" ? 0 : envInt("KEEP_READ_MS", 20)) : 0
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
   // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
@@ -405,13 +476,16 @@ export const main = (): i32 => {
   // database in the serving loop (measured 100-450 ms a commit when it sat at
   // RESTART_FRAMES).
   const restartFrames: i32 = envInt("RESTART_FRAMES", 16384)
-  const autocheckpoint: i32 = envInt("AUTOCHECKPOINT", 4 * restartFrames)
+  // With a log that may grow to `walHoldFrames` it sits a quarter above that.
+  const soft: i32 = toI32(cfg.walHoldFrames)
+  const backstop: i32 = 4 * restartFrames > soft + soft / 4 ? 4 * restartFrames : soft + soft / 4
+  const autocheckpoint: i32 = envInt("AUTOCHECKPOINT", backstop)
   const index: i32 = preforkWith(process.argv, prefork)
   if (index < 0) {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames, (getenv("PAGE_DROP") ?? "0") === "1")
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 2000), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames, (getenv("PAGE_DROP") ?? "0") === "1", (getenv("WAL_DROP") ?? "1") !== "0")
   }
   if (split && index === workers + 1) {
     return restarter(cfg.sqlitePath, envInt("RESTART_POLL_MS", 50), toI64(restartFrames), toI64(envInt("TAIL_FRAMES", 1024)), (getenv("STATS") ?? "0") === "1")
@@ -421,8 +495,10 @@ export const main = (): i32 => {
   // taken waits for the next pass instead of sleeping in SQLite.
   // journal_size_limit: the first commit after the log starts again cuts the
   // WAL file to this size, which takes its pages out of the kernel's page
-  // cache (`WAL_LIMIT_KIB`; -1, the default, keeps the file whole).
-  const walLimit: i64 = (getenv("WAL_LIMIT_KIB") ?? "-1") === "-1" ? toI64(-1) : toI64(envInt("WAL_LIMIT_KIB", 0)) * toI64(1024)
+  // cache and gives its space back (`WAL_LIMIT_KIB`; -1 keeps the file whole).
+  const walLimit: i64 = (getenv("WAL_LIMIT_KIB") ?? "") === "-1"
+    ? toI64(-1)
+    : (getenv("WAL_LIMIT_KIB") ?? "") === "0" ? toI64(0) : toI64(envInt("WAL_LIMIT_KIB", 65536)) * toI64(1024)
   const db = open(cfg.sqlitePath, [
     `PRAGMA journal_size_limit=${walLimit}`,
     "PRAGMA journal_mode=WAL",

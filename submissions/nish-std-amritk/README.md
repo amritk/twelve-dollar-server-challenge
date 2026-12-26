@@ -12,11 +12,39 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.74.0.** Changes since the version of this entry that
+**Builds with Nish 0.76.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **The log is left to grow instead of starting again every 64 MiB**
+  (`src/main.ts`): starting it again needs the writes held until the
+  checkpointer has copied and synced the last frames, which at 270,000 users
+  came about three times every 10 s, for up to 240-330 ms, and the held writes
+  then went in one commit that kept the loop from its reads. A wait past
+  40 ms makes the clients' kernels send their ACKs alone, and the extra
+  packets can grow a short stall into seconds of them. Now the log may take
+  half the disk space free at startup, at most 8 GiB (`WAL_HOLD_FRAMES`), as
+  FicshScript's and HolyPHP's do. Reaching the limit works as before: writes
+  are held once and the log starts again. With it:
+  - the checkpointer drops the frames it has copied from the kernel's page
+    cache (`WAL_DROP`), all but the first 64 MiB, and the file is cut to that
+    when the log starts again (`WAL_LIMIT_KIB=65536`). A frame is not a whole
+    page, so writing over a dropped one reads it back from the disk first,
+    in the serving loop (81 ms, seen in a trace);
+  - it runs every 2 s, not every 250 ms (`CHECKPOINT_MS`): each run syncs the
+    log, and a commit that meets the sync waits for it (10-42 ms);
+  - writes gather for 12 ms, not 5 (`WRITE_WIN_MS`), so there are fewer
+    commits. They are still answered only after their `COMMIT` returns.
+  - A process killed under load leaves a longer log, which SQLite reads
+    through on the next open. Killed with `kill -9` after 400,000 confirmed
+    posts, it kept all of them and `integrity_check` passed.
+
+  On the replica, seconds of a 165-second hold at 270,000 users with a p99
+  over 40 ms: 31, 34 and 58 with the old settings, 8, 9, 9 and 34 with these
+  (the 34 is one run with an 18-second pile-up, whose cause is not known).
+  Whole runs that passed the test's limits: 1 of 3 before, 2 of 4 now, and 2
+  of 3 at 285,000.
 - **Requests gather for up to 2 ms or 128 events (`BATCH_US=2000`,
   `BATCH_MIN=128`; were 1000 and 64)** (`src/main.ts`): fewer waits and
   wakes a request. On the replica, one server alternating the two settings
@@ -30,7 +58,9 @@ machine) or in instructions a request:
   is written with one bounds check, and numbers eight digits at a time.
   About 6% fewer user instructions a request, and little time. Responses
   are byte-identical to the previous build's over 2,002 requests.
-- **Nish 0.74.0** (`install.sh`): each ring connection's state sits in its
+- **Nish 0.76.0** (`install.sh`): the same instructions a request as 0.74.0
+  within 0.3% and the same bytes over 2,002 requests.
+- **Nish 0.74.0**: each ring connection's state sits in its
   slot's own 128-byte record, so a completion touches one or two cache lines
   instead of several arrays. On the replica at 300,000 users, app CPU is
   within the run-to-run spread of 0.73.0's (57.5/49.6% vs 56.3/53.3%).
@@ -164,7 +194,7 @@ machine) or in instructions a request:
   queue makes wait only wait longer (280,000 failed the hold on p99,
   3.83 s), and every queued request's input is read into the server's
   memory. It is kept as a setting and left off.
-- **5 ms write window (`WRITE_WIN_MS=5`)** (`src/main.ts`): writes are
+- **5 ms write window (`WRITE_WIN_MS=5`; 12 ms since)** (`src/main.ts`): writes are
   gathered for up to 5 ms (or 256 of them) and committed as one group,
   instead of one group a pass (about every 2.6 ms at 300,000 users). On a local rig at
   300,000 users the time spent committing fell from 4.3% of the core to
@@ -232,7 +262,7 @@ machine) or in instructions a request:
   `rust-iouring-kensac`. Also retries transient `pollWaitBatchUs` errors
   (`-11`, `-12`, `-16`) alongside `-4` (`EINTR`).
 
-- **Passive-only WAL restart (`WAL_HOLD_FRAMES=16384`, `WAL_HOLD_MAX_MS=400`)**
+- **Passive-only WAL restart (`WAL_HOLD_FRAMES=16384`, a larger limit since; `WAL_HOLD_MAX_MS=400`)**
   (`src/server.ts`, `src/main.ts`): removes the separate `RESTART` checkpointer
   process and never runs `PRAGMA wal_checkpoint(RESTART)`. Instead, the single
   low-priority checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
@@ -408,25 +438,20 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   `INSERT … VALUES … ON CONFLICT DO NOTHING`. An `INSERT … SELECT` may write many rows, so SQLite gives it a
   statement journal, which inside a group copied each page the group had
   already changed.
-- **Checkpoints off the request path.** The checkpointer, at `nice`
-  `CHECKPOINT_NICE` (10), runs a PASSIVE checkpoint every `CHECKPOINT_MS`
-  (250); once the log holds `RESTART_FRAMES` (16,384) frames, a second
-  process at normal priority (`CKPT_SPLIT`, 1) waits until the copy is within
-  1,024 frames of the end, then runs a RESTART checkpoint that holds writers
-  off briefly, copies the rest and syncs. At 2,048 frames the RESTARTs came every second or so under
-  load, and on the box's disk (2.6 ms a synced 4 KiB write) they held the
-  write lock 2–3 s of every 10, which showed as 1–2 s spikes in the writes'
-  latency; at 16,384 they hold it about a millisecond. SQLite syncs the database file only at a checkpoint that
-  copied the whole log, so under steady writes the RESTART would write out
-  every page the PASSIVE checkpoints dirtied, holding the write lock
-  throughout. The checkpointer syncs the file itself first, without the lock,
-  leaving the RESTART only its last frames. Its `busy_timeout` is 0: a
-  RESTART that a reader blocks gives up the lock at once and is tried again a
-  millisecond later, rather than held through SQLite's backoff. The serving
-  processes' `wal_autocheckpoint` (four times `RESTART_FRAMES`) is only a
-  backstop: an autocheckpoint runs inside a commit and syncs the log and the
-  database there, which at 16,384 pages, level with the RESTART, stalled the
-  serving loop 100–450 ms a commit every few seconds.
+- **Checkpoints off the request path.** The checkpointer, a process at
+  `nice` `CHECKPOINT_NICE` (10), runs a PASSIVE checkpoint every
+  `CHECKPOINT_MS` (2,000), which never waits for the server or makes it
+  wait for a lock. The log grows until it holds `WAL_HOLD_FRAMES` frames (as
+  many as fit in half the disk space free at startup, at most 8 GiB, at
+  least 64 MiB). Then the serving loop holds new writes, at most
+  `WAL_HOLD_MAX_MS` (400) at a time, while reads go on; the checkpointer,
+  which has been syncing the database file since the log was seven eighths
+  full, copies the last frames, and the next write starts the log again. A
+  log that is fully copied in a quiet moment starts again by itself.
+  The serving process's `wal_autocheckpoint`, a quarter above the limit, is
+  only a backstop: one that fires runs inside a commit and syncs both files
+  there. `WAL_HOLD_FRAMES=0` brings back the earlier design, a second
+  process running RESTART checkpoints every `RESTART_FRAMES` (16,384) frames.
 - **Rows straight into JSON.** Text goes from the record into the response
   through `nish/json`'s `jsonPutString`, whose runtime kernel finds the bytes
   to escape and copies the rest in blocks of 16, 8 or 4 bytes. The post
@@ -471,10 +496,10 @@ writes), `BATCH_MIN` (128), `BATCH_MS`
 (350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `PAGE_DROP` (0;
 1 drops the database file's pages from the page cache after a checkpoint
-that copied the whole log), `WAL_LIMIT_KIB` (-1, the WAL file kept whole;
+that copied the whole log), `WAL_LIMIT_KIB` (65536; -1 keeps the WAL file whole,
 otherwise the size it is cut to when it starts again), `MMAP_MIB` (0),
 `BATCH_US` (2000; 0 uses `BATCH_MS`),
-`CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
+`CHECKPOINT_MS` (2000), `WAL_HOLD_FRAMES` (the frames that fit in half the free disk space, at most 8 GiB; 0 uses the RESTART checkpointer), `WAL_DROP` (1; 0 keeps copied frames in the page cache), `WRITE_WIN_MS` (12), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`, or a quarter above `WAL_HOLD_FRAMES` when that is more),
 `CHECKPOINT_NICE` (10; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
 through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
@@ -624,7 +649,9 @@ code:
 - [ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit):
   dropping the database file's checkpointed pages from the kernel's page
   cache, `journal_size_limit=0`, and a 50 MiB page cache (the settings
-  `PAGE_DROP`, `WAL_LIMIT_KIB` and `CACHE_KIB`, off by default).
+  `PAGE_DROP`, `WAL_LIMIT_KIB=0` and `CACHE_KIB=51200`, off by default);
+  a log that may grow to half the free disk space, at most 8 GiB, its copied
+  frames dropped from the page cache; and the 12 ms write window.
 
 [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
 [c-epoll-unorig-username](../c-epoll-unorig-username) were also built and run
